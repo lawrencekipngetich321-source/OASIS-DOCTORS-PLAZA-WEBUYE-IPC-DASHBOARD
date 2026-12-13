@@ -4,7 +4,6 @@ from pathlib import Path
 
 import docx, openpyxl
 import pandas as pd
-import plotly.express as px
 import streamlit as st
 from docx.table import Table
 from pptx import Presentation
@@ -18,11 +17,10 @@ from reportlab.lib.styles import getSampleStyleSheet
 from reportlab.platypus import Image, Paragraph, SimpleDocTemplate, Spacer, Table as PTable
 from xml.sax.saxutils import escape
 
+from layout import INDIGO, MINT, PURPLE, RATING, TEAL, apply_style, bar, hero, logo
+
 ROOT = Path(__file__).parent
-DATA, LOGO = ROOT / "data", str(ROOT / "assets" / "logo.png")
-PURPLE, INDIGO, TEAL, MINT = "#582C83", "#24096D", "#00B2A9", "#EAF8F8"
 FACILITY = "Oasis Doctors Plaza, Webuye"
-RATING = {"Strength": "#00877F", "Needs improvement": "#B7791F", "Weakness": "#B83251", "Not assessed": "#777788"}
 TOOLS = {
     "TB/IPC audit": "Facility_IPC_and_TB_PC_Comprehensive_Audit_Tool.docx",
     "Patient safety audit": "Hospital_Patient_Safety_Audit_Checklist.docx",
@@ -44,9 +42,17 @@ ACTIONS = [
 ]
 
 # ---------- data ----------
+def find(fname):
+    """Look in data/ first, then next to app.py."""
+    for path in (ROOT / "data" / fname, ROOT / fname):
+        if path.exists():
+            return path
+    st.error(f"Missing file: {fname}. Upload it to the data folder of your GitHub repository.")
+    st.stop()
+
 @st.cache_data
 def load_tool(fname):
-    d = docx.Document(DATA / fname)
+    d = docx.Document(find(fname))
     sections, title = [], "General"
     for el in d.element.body:
         if el.tag.endswith("}p"):
@@ -66,7 +72,7 @@ def load_tool(fname):
 
 @st.cache_data
 def load_sheet(fname, sheet):
-    rows = list(openpyxl.load_workbook(DATA / fname, data_only=True)[sheet].iter_rows(values_only=True))
+    rows = list(openpyxl.load_workbook(find(fname), data_only=True)[sheet].iter_rows(values_only=True))
     h = next(i for i, r in enumerate(rows) if str(r[0]).strip() == "No.")
     keep = [j for j, v in enumerate(rows[h]) if v and len(str(v).strip()) > 1]
     body = [r for r in rows[h + 1:] if str(r[0] or "").strip().isdigit()]
@@ -157,7 +163,7 @@ def make_pdf(tools):
     for n in ("Title", "Heading1", "Heading2"):
         sty[n].textColor = colors.HexColor(PURPLE)
     P = lambda t, s="BodyText": Paragraph(escape(str(t)), sty[s])
-    story = [Image(LOGO, width=200, height=54), P("IPC and safety audit report", "Title"), P(meta())]
+    story = [Image(logo(), width=200, height=54), P("IPC and safety audit report", "Title"), P(meta())]
     for tool in tools:
         res = analyse(tool, ss.store)
         rows = [["Area", "Yes", "No", "N/A", "Score", "Rating"]] + [
@@ -198,7 +204,7 @@ def make_pptx(tools):
             b.fill.fore_color.rgb = rgb(c)
             b.line.fill.background()
         text(s, [title], .5, .25, 12.3, .7, 26, "#FFFFFF", True)
-        s.shapes.add_picture(LOGO, Inches(10.9), Inches(6.75), width=Inches(2.2))
+        s.shapes.add_picture(logo(), Inches(10.9), Inches(6.75), width=Inches(2.2))
         return s
 
     def bullets(title, lines, per=5):
@@ -236,26 +242,12 @@ def make_pptx(tools):
 def exports(tools, key):
     if st.button("Prepare PDF and PowerPoint", key="prep" + key, type="primary"):
         a, b = st.columns(2)
-        a.download_button("Download PDF", make_pdf(tools), f"{key}.pdf", "application/pdf", on_click="ignore" if st.__version__ >= "1.43" else None)
+        a.download_button("Download PDF", make_pdf(tools), f"{key}.pdf", "application/pdf", on_click="ignore")
         b.download_button("Download PowerPoint", make_pptx(tools), f"{key}.pptx",
                           "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                          on_click="ignore" if st.__version__ >= "1.43" else None)
+                          on_click="ignore")
 
 # ---------- pages ----------
-def hero(title, sub):
-    st.markdown(f'<div class="hero"><h1>{title}</h1><p>{sub}</p></div>', unsafe_allow_html=True)
-
-def bar(res):
-    df = pd.DataFrame([r for r in res if r["pct"] is not None])
-    if df.empty:
-        st.info("Answer some checkpoints to see scores and charts.")
-        return
-    fig = px.bar(df, x="pct", y="area", color="rating", color_discrete_map=RATING, orientation="h",
-                 text="pct", labels={"pct": "Compliance %", "area": "", "rating": ""}, range_x=[0, 108])
-    fig.update_layout(height=160 + 32 * len(df), yaxis={"categoryorder": "array", "categoryarray": df.area[::-1].tolist()},
-                      margin=dict(l=0, r=0, t=10, b=0), legend=dict(orientation="h", y=1.02, yanchor="bottom"))
-    st.plotly_chart(fig)
-
 def analysis(tool):
     res = analyse(tool, ss.store)
     st.write(summary(res))
@@ -353,13 +345,7 @@ def final_report():
 st.set_page_config(page_title="Oasis IPC dashboard", page_icon="🏥", layout="wide")
 ss.setdefault("store", {})
 ss.setdefault("baseline", {})
-st.markdown(f"""<style>
-[data-testid="stSidebar"] {{background:{MINT}; border-top:14px solid {PURPLE};}}
-.hero {{background:linear-gradient(165deg,{INDIGO} 40%,{TEAL} 120%); padding:1.6rem 2rem;
-        border-radius:0 0 48px 48px; margin-bottom:1.2rem;}}
-.hero h1,.hero p {{color:#fff; margin:0; padding:0;}}
-[data-testid="stMetric"] {{background:{MINT}; border-left:6px solid {TEAL}; padding:1rem; border-radius:8px;}}
-</style>""", unsafe_allow_html=True)
+apply_style()
 
 pg = st.navigation([
     st.Page(overview, title="Overview", default=True),
@@ -371,7 +357,7 @@ pg = st.navigation([
     st.Page(final_report, title="Final report"),
 ])
 with st.sidebar:
-    st.image(LOGO)
+    st.image(logo())
     st.download_button("Save my work", json.dumps(ss.store, default=str), f"oasis_audit_{date.today()}.json", "application/json")
     st.file_uploader("Reopen saved work", type="json", key="up_now")
     st.button("Load saved work", on_click=restore, args=("up_now", "store"))
