@@ -1,9 +1,11 @@
-import io, json, re
-from datetime import date
+import io, json, re, sqlite3
+from contextlib import closing
+from datetime import date, timedelta
 from pathlib import Path
 
 import docx, openpyxl
 import pandas as pd
+import plotly.express as px
 import streamlit as st
 from docx.table import Table
 from pptx import Presentation
@@ -79,44 +81,62 @@ def load_sheet(fname, sheet):
     return pd.DataFrame([["" if r[j] is None else str(r[j]) for j in keep] for r in body],
                         columns=[str(rows[h][j]).strip() for j in keep]).loc[:, lambda d: ~d.columns.duplicated()]
 
-# ---------- persistent state ----------
+# ---------- storage ----------
 ss = st.session_state
+DB = ROOT / "records.db"
+YEARS = [f"{y}/{str(y + 1)[2:]}" for y in range(2025, 2035)]
+QS = ["1st quarter (Oct-Dec)", "2nd quarter (Jan-Mar)", "3rd quarter (Apr-Jun)", "4th quarter (Jul-Sep)"]
+WARDS = ["Whole facility", "Outpatient", "General ward", "Maternity", "Newborn unit", "Paediatric ward",
+         "Theatre", "Laboratory", "Pharmacy", "TB clinic", "Casualty"]
+TYPES = ["IPC/TBIPC assessment", "Routine spot check", "Observational practice audit", "Environmental audit"]
+SEV = ["Critical", "High", "Medium", "Low"]
+MONTHS = ["Oct", "Nov", "Dec", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep"]
+NOW_Y = max(0, min(len(YEARS) - 1, date.today().year - (date.today().month < 10) - 2025))
+NOW_Q = (date.today().month - 10) % 12 // 3
 
-def save(key):
-    ss.store[key] = ss["w_" + key]
+def db(sql, args=()):
+    with closing(sqlite3.connect(DB, timeout=20)) as c, c:
+        c.execute("create table if not exists r(k text primary key, v text)")
+        c.execute("create table if not exists f(k text primary key, pdf blob, ppt blob)")
+        return c.execute(sql, args).fetchall()
 
-def kept(widget, label, key, *args, default="", **kw):
-    """Widget whose value survives page changes."""
-    if "w_" + key not in ss:
-        ss["w_" + key] = ss.store.get(key, default)
-    return widget(label, *args, key="w_" + key, on_change=save, args=(key,), **kw)
+def get(k):
+    row = db("select v from r where k=?", (k,))
+    return json.loads(row[0][0]) if row else None
 
-def restore(upload_key, target):
-    f = ss.get(upload_key)
-    if not f:
-        return
-    try:
-        data = json.load(f)
-        assert isinstance(data, dict)
-    except Exception:
-        ss.load_error = "That file is not a saved dashboard file."
-        return
-    ss[target] = data
-    if target == "store":
-        for k in [k for k in ss if str(k).startswith(("w_", "ed_"))]:
-            del ss[k]
+def put(k, v):
+    db("insert or replace into r values(?,?)", (k, json.dumps(v, default=str)))
+
+def audits():
+    return [(k.split("|")[1:], json.loads(v)) for k, v in db("select k,v from r where k like 'audit|%'")]
+
+def field(widget, label, rk, name, *args, **kw):
+    d = ss.drafts[rk]
+    key = f"w|{rk}|{name}|{ss.n}"
+    if key not in ss:
+        v = d.get(name)
+        if widget is st.date_input:
+            v = date.fromisoformat(v) if v else None
+            kw["value"] = None
+        elif widget is not st.radio:
+            v = v or ""
+        ss[key] = v
+    def keep():
+        d[name] = str(ss[key]) if widget is st.date_input and ss[key] else ss[key]
+    widget(label, *args, key=key, on_change=keep, **kw)
 
 # ---------- analysis ----------
-def analyse(tool, store):
+def rating(p):
+    return "Not assessed" if p is None else "Strength" if p >= 85 else "Needs improvement" if p >= 60 else "Weakness"
+
+def analyse(tool, recs):
     out = []
     for s, (area, items) in enumerate(load_tool(TOOLS[tool])):
-        ans = [store.get(f"{tool}|{s}|{i}") for i in range(len(items))]
-        yes, no, na = ans.count("Yes"), ans.count("No"), ans.count("N/A")
+        ans = [[r.get(f"{s}|{i}") for r in recs] for i in range(len(items))]
+        yes, no, na = (sum(a.count(x) for a in ans) for x in ("Yes", "No", "N/A"))
         pct = round(100 * yes / (yes + no), 1) if yes + no else None
-        rating = ("Not assessed" if pct is None else "Strength" if pct >= 85
-                  else "Needs improvement" if pct >= 60 else "Weakness")
-        out.append(dict(area=area, yes=yes, no=no, na=na, total=len(items), pct=pct, rating=rating,
-                        gaps=[q for (_, q), a in zip(items, ans) if a == "No"]))
+        out.append(dict(area=area, yes=yes, no=no, na=na, total=len(items) * max(1, len(recs)), pct=pct,
+                        rating=rating(pct), gaps=[q for (_, q), a in zip(items, ans) if "No" in a]))
     return out
 
 def overall(res):
@@ -133,39 +153,59 @@ def recommend(res):
                       ("Medium", "within 1 month") if r["pct"] < 85 else ("Low", "within 3 months"))
         action = next((a for k, a in ACTIONS if re.search(k, r["area"].lower())),
                       "Assign an owner, close each failed checkpoint and re-audit.")
-        recs.append(f"{level} priority, {due}. {r['area']} ({r['pct']}%): {action} "
-                    f"First gap to close: {r['gaps'][0]}")
+        recs.append(f"{level} priority, {due}. {r['area']} ({r['pct']}%): {action} First gap: {r['gaps'][0]}")
     return recs
 
-def changes(tool, res):
-    if not ss.baseline:
-        return []
-    old = {r["area"]: r["pct"] for r in analyse(tool, ss.baseline)}
-    return [(r["area"], old[r["area"]], r["pct"], round(r["pct"] - old[r["area"]], 1))
-            for r in res if r["pct"] is not None and old.get(r["area"]) is not None]
-
 def summary(res):
-    done = sum(r["yes"] + r["no"] + r["na"] for r in res)
-    total = sum(r["total"] for r in res)
-    count = {k: sum(r["rating"] == k for r in res) for k in RATING}
-    return (f"Overall compliance: {fmt(overall(res))}. {done} of {total} checkpoints answered. "
-            f"{count['Strength']} strong areas, {count['Needs improvement']} needing improvement, "
-            f"{count['Weakness']} weak, {count['Not assessed']} not assessed.")
+    c = {k: sum(r["rating"] == k for r in res) for k in RATING}
+    return (f"Overall compliance: {fmt(overall(res))}. {c['Strength']} strong areas, {c['Needs improvement']} "
+            f"needing improvement, {c['Weakness']} weak, {c['Not assessed']} not assessed.")
+
+def period(tool, y, q):
+    return [v for p, v in audits() if p[:3] == [tool, y, str(q)]]
+
+def results(tool):
+    return analyse(tool, period(tool, *ss.rp))
+
+def previous(y, q):
+    return (y, q - 1) if q else (f"{int(y[:4]) - 1}/{y[2:4]}", 3)
+
+def changes(tool, res):
+    old = {r["area"]: r["pct"] for r in analyse(tool, period(tool, *previous(*ss.rp)))}
+    return [(r["area"], old[r["area"]], r["pct"], round(r["pct"] - old[r["area"]], 1))
+            for r in res if r["pct"] is not None and old[r["area"]] is not None]
+
+def quarters(tool):
+    y = ss.rp[0]
+    p = [overall(analyse(tool, period(tool, y, q))) for q in range(4)]
+    return [{"Audit": tool, "Comparison": f"Q{i + 1} to Q{i + 2}", "Earlier %": a, "Later %": b,
+             "Change": None if a is None or b is None else round(b - a, 1)} for i, (a, b) in enumerate(zip(p, p[1:]))]
+
+def headline():
+    out = []
+    for t in TOOLS:
+        out.append(f"{t}. {summary(results(t))}")
+        out += [f"{t}, {r['Comparison']}: {r['Earlier %']}% to {r['Later %']}% ({r['Change']:+} points)"
+                for r in quarters(t) if r["Change"] is not None]
+    return out
+
+def notes(tool):
+    return "\n".join(f"{p[3]}: {v['rec']}" for p, v in audits()
+                     if p[:3] == [tool, ss.rp[0], str(ss.rp[1])] and v.get("rec"))
 
 def meta():
-    g = lambda k: ss.store.get(k) or "-"
-    return (f"{FACILITY} | Department: {g('dept')} | Auditor: {g('auditor')} | "
-            f"Audit date: {g('adate')} | Report date: {date.today():%d %b %Y}")
-
+    y, q = ss.rp
+    who = {f"{v.get('name')} ({v.get('date', 'no date')})" for t in TOOLS for v in period(t, y, q) if v.get("name")}
+    return f"{FACILITY} | {y}, {QS[q]} | Audited by: {', '.join(sorted(who)) or '-'} | Report date: {date.today():%d %b %Y}"
 # ---------- exports ----------
 def make_pdf(tools):
     buf, sty = io.BytesIO(), getSampleStyleSheet()
     for n in ("Title", "Heading1", "Heading2"):
         sty[n].textColor = colors.HexColor(PURPLE)
     P = lambda t, s="BodyText": Paragraph(escape(str(t)), sty[s])
-    story = [Image(logo(), width=200, height=54), P("IPC and safety audit report", "Title"), P(meta())]
+    story = [Image(logo(), width=200, height=54), P("IPC and safety audit report", "Title"), P(meta()), P("Summary of all three audits", "Heading1")] + [P(x) for x in headline()]
     for tool in tools:
-        res = analyse(tool, ss.store)
+        res = results(tool)
         rows = [["Area", "Yes", "No", "N/A", "Score", "Rating"]] + [
             [P(r["area"]), r["yes"], r["no"], r["na"], fmt(r["pct"]), P(r["rating"])] for r in res]
         table = PTable(rows, colWidths=[205, 32, 32, 32, 75, 100], repeatRows=1, style=[
@@ -177,8 +217,8 @@ def make_pdf(tools):
         story += [P("System recommendations", "Heading2")] + [P(x) for x in recommend(res) or ["No failed checkpoints recorded."]]
         ch = changes(tool, res)
         if ch:
-            story += [P("Change since previous audit", "Heading2")] + [P(f"{a}: {o}% to {n}% ({d:+} points)") for a, o, n, d in ch]
-        story += [P("Auditor’s recommendations", "Heading2"), P(ss.store.get("rec|" + tool) or "None recorded.")]
+            story += [P("Comparison with previous quarter", "Heading2")] + [P(f"{a}: {o}% to {n}% ({d:+} points)") for a, o, n, d in ch]
+        story += [P("Auditor’s recommendations", "Heading2"), P(notes(tool) or "None recorded.")]
     story += [Spacer(1, 30), P("Auditor signature: ____________    IPC chair signature: ____________")]
     SimpleDocTemplate(buf, pagesize=A4, leftMargin=36, rightMargin=36).build(story)
     return buf.getvalue()
@@ -213,9 +253,13 @@ def make_pptx(tools):
 
     cover = slide(FACILITY)
     text(cover, ["IPC and safety audit report"], .8, 2.4, 11.5, 1, 40, PURPLE, True)
-    text(cover, [meta()] + [f"{t}: {fmt(overall(analyse(t, ss.store)))}" for t in tools], .8, 3.8, 11.5, 2.5, 18)
+    text(cover, [meta()] + [f"{t}: {fmt(overall(results(t)))}" for t in tools], .8, 3.8, 11.5, 2.5, 18)
+    bullets("Summary of all three audits", headline(), 6)
     for tool in tools:
-        res = analyse(tool, ss.store)
+        res = results(tool)
+        ch = changes(tool, res)
+        if ch:
+            bullets(tool + ": change since previous quarter", [f"{a}: {o}% to {n}% ({d:+})" for a, o, n, d in ch], 8)
         bullets(tool + ": overview", [summary(res)])
         scored = [r for r in res if r["pct"] is not None]
         for i in range(0, len(scored), 10):
@@ -233,84 +277,92 @@ def make_pptx(tools):
             plot.series[0].format.fill.solid()
             plot.series[0].format.fill.fore_color.rgb = rgb(TEAL)
         bullets(tool + ": recommendations", recommend(res) or ["No failed checkpoints recorded."], 4)
-        note = ss.store.get("rec|" + tool) or "None recorded."
+        note = notes(tool) or "None recorded."
         bullets(tool + ": auditor’s recommendations", [note[i:i + 600] for i in range(0, len(note), 600)], 2)
     buf = io.BytesIO()
     prs.save(buf)
     return buf.getvalue()
 
-def exports(tools, key):
-    if st.button("Prepare PDF and PowerPoint", key="prep" + key, type="primary"):
-        a, b = st.columns(2)
-        a.download_button("Download PDF", make_pdf(tools), f"{key}.pdf", "application/pdf", on_click="ignore")
-        b.download_button("Download PowerPoint", make_pptx(tools), f"{key}.pptx",
-                          "application/vnd.openxmlformats-officedocument.presentationml.presentation",
-                          on_click="ignore")
-
-# ---------- pages ----------
-def analysis(tool):
-    res = analyse(tool, ss.store)
-    st.write(summary(res))
-    bar(res)
-    cols = st.columns(3)
-    for col, rating, title in zip(cols, list(RATING)[:3], ["Strengths", "To improve", "Weaknesses"]):
-        col.subheader(title)
-        for r in res:
-            if r["rating"] == rating:
-                col.markdown(f"**{r['pct']}%** {r['area']}")
-    ch = changes(tool, res)
-    if ch:
-        st.subheader("Change since previous audit")
-        st.dataframe(pd.DataFrame(ch, columns=["Area", "Previous %", "Current %", "Change"]), hide_index=True)
-    else:
-        st.caption("Upload a previous audit file in the sidebar to see which areas improved or declined.")
-    st.subheader("System recommendations")
-    for x in recommend(res) or ["No failed checkpoints recorded."]:
-        st.markdown("- " + x)
+def pick_period(key):
+    a, b = st.columns(2)
+    y = a.selectbox("Year", YEARS, index=NOW_Y, key="y" + key)
+    q = b.selectbox("Quarter", range(4), index=NOW_Q, format_func=QS.__getitem__, key="q" + key)
+    return y, q
 
 def audit_page(tool):
-    hero(tool, "Tick Yes, No or N/A for each checkpoint. Scores update as you go.")
-    sections = load_tool(TOOLS[tool])
-    fill, ana = st.tabs(["Fill the tool", "Analysis"])
-    with fill:
-        s = st.selectbox("Section", range(len(sections)), key="sec" + tool,
-                         format_func=lambda i: f"{i + 1}. {sections[i][0]}")
-        for i, (no, q) in enumerate(sections[s][1]):
-            with st.container(border=True):
-                kept(st.radio, f"**{no}**  {q}", f"{tool}|{s}|{i}", ["Yes", "No", "N/A"], default=None, horizontal=True)
-        kept(st.text_area, "Evidence and comments for this section", f"ev|{tool}|{s}")
-    with ana:
-        analysis(tool)
-    st.subheader("Your recommendations")
-    kept(st.text_area, "Recommendations, responsible person and due date", "rec|" + tool, height=130)
-    exports([tool], tool.replace("/", "-").replace(" ", "_"))
+    hero(tool, "Choose the period and unit, tick each checkpoint, then sign and save.")
+    y, q = pick_period(tool)
+    a, b = st.columns(2)
+    ward = a.selectbox("Ward / unit", WARDS, key="wd" + tool)
+    kind = b.selectbox("Audit type", TYPES, key="ty" + tool)
+    rk = f"audit|{tool}|{y}|{q}|{ward}|{kind}"
+    if rk not in ss.drafts:
+        ss.drafts[rk] = get(rk) or {}
+    d, sections = ss.drafts[rk], load_tool(TOOLS[tool])
+    st.caption("Saved record" if get(rk) else "Not saved yet")
+    s = st.selectbox("Section", range(len(sections)), key="sec" + tool,
+                     format_func=lambda i: f"{i + 1}. {sections[i][0]}")
+    for i, (no, text) in enumerate(sections[s][1]):
+        with st.container(border=True):
+            field(st.radio, f"**{no}**  {text}", rk, f"{s}|{i}", ["Yes", "No", "N/A"], horizontal=True)
+    field(st.text_area, "Evidence and comments for this section", rk, f"ev|{s}")
+    st.subheader("Analysis")
+    res = analyse(tool, [d])
+    st.write(summary(res))
+    bar(res)
+    for x in recommend(res):
+        st.markdown("- " + x)
+    field(st.text_area, "Your recommendations", rk, "rec")
+    st.subheader("Person administering the audit")
+    a, b = st.columns(2)
+    with a: field(st.text_input, "Name", rk, "name")
+    with b: field(st.date_input, "Date of audit", rk, "date")
+    if st.button("Save audit", type="primary"):
+        if d.get("name") and d.get("date"):
+            put(rk, d)
+            st.success(f"Saved for {y}, {QS[q]}, {ward}.")
+        else:
+            st.error("Enter your name and the date of audit before saving.")
+    sure = st.checkbox("I want to clear this record, including the saved copy")
+    if st.button("Clear entries", disabled=not sure):
+        db("delete from r where k=?", (rk,))
+        db("delete from r where k like ?", (f"capa|{rk}|%",))
+        ss.drafts[rk] = {}
+        ss.n += 1
+        st.rerun()
 
 def plan_page(title, fname, sheet, tracker=None):
-    hero(title, "October 2026 to September 2027. Edit cells to record progress.")
-    name, months = title, ["Oct", "Nov", "Dec", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep"]
+    hero(title, "One saved work plan for each year (October to September).")
+    y = st.selectbox("Plan year", YEARS, index=NOW_Y, key="py" + title)
     df = load_sheet(fname, sheet)
     if tracker:
-        with st.expander("Full work plan", expanded=True):
+        with st.expander("Full work plan"):
             st.dataframe(df, hide_index=True)
         df = load_sheet(fname, tracker)
-    df = df.rename(columns={c: c.title() for c in df.columns if c.title() in months})
-    df = df[[c for c in df.columns if c not in months and not c.startswith("Remarks")] + months +
-            [c for c in df.columns if c.startswith("Remarks")][:1]]
-    key = "ed_" + name
+    df = df.rename(columns={c: c.title() for c in df.columns if c.title() in MONTHS})
+    df = df[[c for c in df.columns if c not in MONTHS and not c.startswith("Remarks")] + MONTHS
+            + [c for c in df.columns if c.startswith("Remarks")][:1]]
+    rk = f"plan|{title}|{y}"
+    key = f"ed|{rk}|{ss.n}"
     if key not in ss:
-        saved = ss.store.get("wp|" + name)
-        ss["base" + name] = pd.DataFrame(saved) if saved else df
-    opts = ["", "Planned", "Done", "Partial", "Missed"]
-    cfg = {m: st.column_config.SelectboxColumn(m, options=opts) for m in months}
-    out = st.data_editor(ss["base" + name], key=key, column_config=cfg, hide_index=True)
-    ss.store["wp|" + name] = out.to_dict("records")
-    cells = out[months].fillna("").stack()
+        saved = ss.drafts.get(rk) or get(rk)
+        ss["base" + rk] = pd.DataFrame(saved) if saved else df
+    cfg = {m: st.column_config.SelectboxColumn(m, options=["", "Planned", "Done", "Partial", "Missed"]) for m in MONTHS}
+    out = st.data_editor(ss["base" + rk], key=key, column_config=cfg, hide_index=True, num_rows="dynamic")
+    ss.drafts[rk] = out.to_dict("records")
+    cells = out[MONTHS].fillna("").stack()
     used = cells[cells != ""]
-    a, b, c = st.columns(3)
-    a.metric("Activities", len(out))
-    b.metric("Month entries recorded", len(used))
-    c.metric("Done", f"{100 * (used == 'Done').mean():.0f}%" if len(used) else "-")
-    st.download_button("Download work plan (CSV)", out.to_csv(index=False), f"{name}.csv", "text/csv")
+    st.metric("Recorded month entries done", f"{100 * (used == 'Done').mean():.0f}%" if len(used) else "-")
+    if st.button("Save work plan", type="primary"):
+        put(rk, ss.drafts[rk])
+        st.success(f"Saved for {y}.")
+    sure = st.checkbox("I want to clear this year's entries")
+    if st.button("Clear entries", disabled=not sure):
+        db("delete from r where k=?", (rk,))
+        ss.drafts.pop(rk, None)
+        ss.n += 1
+        st.rerun()
+    st.download_button("Download (CSV)", out.to_csv(index=False), f"{title} {y[:4]}.csv", "text/csv")
 
 def tbipc_plan():
     plan_page("TB IPC work plan", "TB_IPC_Work_Plan_from_Oct_2026-Sept_2027.xlsx", "TB IPC Work Plan 2026", "Monthly Implementation")
@@ -318,51 +370,182 @@ def tbipc_plan():
 def ipc_plan():
     plan_page("IPC annual work plan", "IPC_Annual_Workplan_from_Oct_2026_to_Sept_2027.xlsx", "IPC Annual Workplan")
 
+PILLARS = {"Hand hygiene": "hand", "PPE use": "ppe|protective|respirat", "Waste and sharps": "waste|sharp",
+           "Environmental cleaning": "clean|environment|laundry", "Isolation and airborne": "isolat|ventilat|cough|triage|airborne",
+           "Devices and care bundles": "device|bundle|catheter|inject|surg"}
+
+def findings(recs):
+    rows = []
+    for p, v in recs:
+        rk = "audit|" + "|".join(p)
+        for s, (area, items) in enumerate(load_tool(TOOLS[p[0]])):
+            pct = analyse(p[0], [v])[s]["pct"]
+            for i, (_, text) in enumerate(items):
+                if v.get(f"{s}|{i}") != "No":
+                    continue
+                sev = ("Critical" if re.search("sharp|needle|steril|isolat|blood|oxygen|post-exposure", text, re.I)
+                       else "High" if pct < 60 else "Medium" if pct < 85 else "Low")
+                k = f"capa|{rk}|{s}|{i}"
+                a = get(k) or {}
+                start = date.fromisoformat(v["date"]) if v.get("date") else date.today()
+                due = date.fromisoformat(a["due"]) if a.get("due") else start + timedelta(days=dict(zip(SEV, (7, 14, 30, 90)))[sev])
+                closed = date.fromisoformat(a["closed"]) if a.get("closed") else None
+                status = a.get("status", "Open")
+                flag = "Verified closed" if status == "Verified closed" else "Overdue" if due < date.today() else status
+                rows.append(dict(key=k, Gap=text, Area=area, Ward=p[3], Year=p[1], Quarter=int(p[2]) + 1,
+                                 Severity=sev, Flag=flag, Owner=a.get("owner", ""), Due=due, Status=status, Closed=closed))
+    return rows
+
 def overview():
-    hero(FACILITY, "Infection prevention, TB control and safety dashboard")
-    for col, tool in zip(st.columns(3), TOOLS):
-        col.metric(tool, fmt(overall(analyse(tool, ss.store))))
-    st.subheader("Audit details")
-    a, b, c = st.columns(3)
-    with a: kept(st.text_input, "Department / unit", "dept")
-    with b: kept(st.text_input, "Auditor(s)", "auditor")
-    with c: kept(st.text_input, "Audit date", "adate")
+    hero(FACILITY, "IPC performance dashboard")
+    everything = audits()
+    with st.expander("Filters", expanded=True):
+        c = st.columns(3)
+        fy = c[0].multiselect("Year", sorted({p[1] for p, _ in everything}))
+        fq = c[1].multiselect("Quarter", range(4), format_func=QS.__getitem__)
+        fm = c[2].multiselect("Month", MONTHS)
+        c = st.columns(4)
+        fw = c[0].multiselect("Ward / unit", WARDS)
+        ft = c[1].multiselect("Audit type", TYPES)
+        fa = c[2].multiselect("Audit tool", list(TOOLS))
+        fs = c[3].multiselect("Severity", SEV)
+        target = st.slider("Target compliance %", 50, 100, 85)
+    recs = [(p, v) for p, v in everything
+            if (not fy or p[1] in fy) and (not fq or int(p[2]) in fq) and (not fw or p[3] in fw)
+            and (not ft or p[4] in ft) and (not fa or p[0] in fa)
+            and (not fm or (v.get("date") and f"{date.fromisoformat(v['date']):%b}" in fm))]
+    if not recs:
+        st.info("No saved audits match. Fill an audit tool and click Save audit.")
+        return
+    scored = [(p, v, analyse(p[0], [v])) for p, v in recs]
+    every = [r for _, _, res in scored for r in res]
+    acts = [a for a in findings(recs) if not fs or a["Severity"] in fs]
+    due = [a for a in acts if a["Status"] == "Verified closed" or a["Due"] < date.today()]
+    ontime = [a for a in due if a["Status"] == "Verified closed" and a["Closed"] and a["Closed"] <= a["Due"]]
+    k = st.columns(4)
+    k[0].metric("Overall compliance", fmt(overall(every)))
+    k[1].metric("Audits completed", len(recs))
+    k[2].metric("Critical / high findings", sum(a["Severity"] in SEV[:2] for a in acts))
+    k[3].metric("Actions closed on time", f"{100 * len(ontime) / len(due):.0f}%" if due else "None due")
+
+    def grouped(groups):
+        out = [dict(area=n, pct=overall(r), rating=rating(overall(r))) for n, r in groups.items()]
+        bar([o for o in out if o["pct"] is not None])
+
+    t1, t2, t3, t4 = st.tabs(["Wards and units", "Audit domains", "Trends and re-audit", "Corrective actions"])
+    with t1:
+        grouped({w: [r for p, _, res in scored if p[3] == w for r in res] for w in sorted({p[3] for p, _ in recs})})
+    with t2:
+        dom = {}
+        for r in every:
+            name = next((n for n, x in PILLARS.items() if re.search(x, r["area"], re.I)), "Other areas")
+            dom.setdefault(name, []).append(r)
+        grouped(dom)
+    with t3:
+        rows = []
+        for y, q, t in sorted({(p[1], int(p[2]), p[0]) for p, _ in recs}):
+            pct = overall([r for p, _, res in scored if (p[1], int(p[2]), p[0]) == (y, q, t) for r in res])
+            if pct is not None:
+                rows.append({"Period": f"{y} Q{q + 1}", "Audit": t, "Compliance %": pct})
+        if rows:
+            fig = px.line(pd.DataFrame(rows), x="Period", y="Compliance %", color="Audit", markers=True, range_y=[0, 105])
+            fig.update_xaxes(type="category", categoryorder="category ascending")
+            fig.add_hline(y=target, line_dash="dash", annotation_text="Target")
+            st.plotly_chart(fig)
+        st.markdown("**Re-audit of previously flagged gaps**")
+        lookup = {tuple(p): v for p, v in everything}
+        re_rows = []
+        for p, v in recs:
+            y, q = previous(p[1], int(p[2]))
+            old = lookup.get((p[0], y, str(q), p[3], p[4]))
+            for s, (_, items) in enumerate(load_tool(TOOLS[p[0]])) if old else []:
+                for i, (_, text) in enumerate(items):
+                    if old.get(f"{s}|{i}") == "No" and v.get(f"{s}|{i}") in ("Yes", "No"):
+                        re_rows.append({"Gap": text, "Ward": p[3], "Period": f"{p[1]} Q{int(p[2]) + 1}",
+                                        "Result": "Improved" if v[f"{s}|{i}"] == "Yes" else "Still failing"})
+        if re_rows:
+            st.dataframe(pd.DataFrame(re_rows), hide_index=True)
+        else:
+            st.caption("Appears once the same ward and audit type is saved in two consecutive quarters.")
+    with t4:
+        if not acts:
+            st.success("No failed checkpoints for these filters.")
+            return
+        cols = ["Gap", "Area", "Ward", "Year", "Quarter", "Severity", "Flag", "Owner", "Due", "Status", "Closed"]
+        edited = st.data_editor(
+            pd.DataFrame(acts).set_index("key")[cols], hide_index=True, disabled=cols[:7],
+            key=f"capa{ss.n}{fy}{fq}{fm}{fw}{ft}{fa}{fs}",
+            column_config={"Status": st.column_config.SelectboxColumn(options=["Open", "In progress", "Verified closed"], required=True),
+                           "Due": st.column_config.DateColumn(), "Closed": st.column_config.DateColumn()})
+        if st.button("Save corrective actions", type="primary"):
+            for key, r in edited.iterrows():
+                closed = r["Closed"] if pd.notna(r["Closed"]) else date.today() if r["Status"] == "Verified closed" else None
+                put(key, dict(owner=r["Owner"] or "", status=r["Status"], closed=closed if r["Status"] == "Verified closed" else None,
+                              due=r["Due"] if pd.notna(r["Due"]) else None))
+            ss.n += 1
+            st.rerun()
 
 def tbipc_audit(): audit_page("TB/IPC audit")
 def patient_audit(): audit_page("Patient safety audit")
 def staff_audit(): audit_page("Staff safety audit")
 
 def final_report():
-    hero("Final report", "All three audits by area of assessment")
+    hero("Final report", "Summary of all three audits for each year and quarter")
+    ss.rp = pick_period("report")
+    st.caption(meta())
+    for x in headline():
+        st.markdown("- " + x)
+    st.subheader("Consecutive quarter comparison")
+    st.dataframe(pd.DataFrame([r for t in TOOLS for r in quarters(t)]), hide_index=True)
     for tool in TOOLS:
         st.header(tool)
-        analysis(tool)
-        st.markdown("**Auditor’s recommendations**")
-        st.write(ss.store.get("rec|" + tool) or "None recorded.")
-    exports(list(TOOLS), "Oasis_final_audit_report")
+        res = results(tool)
+        bar(res)
+        for x in recommend(res):
+            st.markdown("- " + x)
+        ch = changes(tool, res)
+        if ch:
+            st.markdown("**Change by area since the previous quarter**")
+            st.dataframe(pd.DataFrame(ch, columns=["Area", "Previous %", "Current %", "Change"]), hide_index=True)
+        st.write(notes(tool))
+    key = f"{ss.rp[0]}|{ss.rp[1]}"
+    name = f"Oasis_report_{ss.rp[0][:4]}_Q{ss.rp[1] + 1}"
+    if st.button("Save report for this quarter", type="primary"):
+        db("insert or replace into f values(?,?,?)", (key, make_pdf(list(TOOLS)), make_pptx(list(TOOLS))))
+    saved = db("select pdf,ppt from f where k=?", (key,))
+    if saved:
+        a, b = st.columns(2)
+        a.download_button("Download PDF", saved[0][0], name + ".pdf", "application/pdf", on_click="ignore")
+        b.download_button("Download PowerPoint", saved[0][1], name + ".pptx", on_click="ignore")
+        if st.button("Delete saved report"):
+            db("delete from f where k=?", (key,))
+            st.rerun()
+
+def restore():
+    try:
+        for k, v in json.load(ss.backup).items():
+            put(k, v)
+        ss.drafts, ss.n = {}, ss.n + 1
+    except Exception:
+        ss.load_error = "Choose a backup file downloaded from this dashboard."
 
 # ---------- layout ----------
 st.set_page_config(page_title="Oasis IPC dashboard", page_icon="🏥", layout="wide")
-ss.setdefault("store", {})
-ss.setdefault("baseline", {})
+ss.setdefault("drafts", {})
+ss.setdefault("n", 0)
+ss.setdefault("rp", (YEARS[NOW_Y], NOW_Q))
 apply_style()
-
-pg = st.navigation([
-    st.Page(overview, title="Overview", default=True),
-    st.Page(tbipc_plan, title="TB IPC work plan"),
-    st.Page(ipc_plan, title="IPC annual work plan"),
-    st.Page(tbipc_audit, title="TB/IPC audit tool"),
-    st.Page(patient_audit, title="Patient safety audit"),
-    st.Page(staff_audit, title="Staff safety audit"),
-    st.Page(final_report, title="Final report"),
-])
+pg = st.navigation([st.Page(f, title=t, default=f is overview) for f, t in [
+    (overview, "Overview"), (tbipc_plan, "TB IPC work plan"), (ipc_plan, "IPC annual work plan"),
+    (tbipc_audit, "TB/IPC audit tool"), (patient_audit, "Patient safety audit"),
+    (staff_audit, "Staff safety audit"), (final_report, "Final report")]])
 with st.sidebar:
     st.image(logo())
-    st.download_button("Save my work", json.dumps(ss.store, default=str), f"oasis_audit_{date.today()}.json", "application/json")
-    st.file_uploader("Reopen saved work", type="json", key="up_now")
-    st.button("Load saved work", on_click=restore, args=("up_now", "store"))
-    st.file_uploader("Previous audit (for comparison)", type="json", key="up_old")
-    st.button("Compare with it", on_click=restore, args=("up_old", "baseline"))
+    st.download_button("Download backup", json.dumps({k: json.loads(v) for k, v in db("select k,v from r")}),
+                       f"oasis_backup_{date.today()}.json", "application/json")
+    st.file_uploader("Restore a backup", type="json", key="backup")
+    if st.button("Restore") and ss.backup:
+        restore()
     if "load_error" in ss:
         st.error(ss.pop("load_error"))
 pg.run()
