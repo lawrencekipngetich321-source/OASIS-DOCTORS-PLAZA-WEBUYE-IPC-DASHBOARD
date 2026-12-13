@@ -65,11 +65,7 @@ def load_tool(fname):
             rows = [[c.text.strip() for c in r.cells] for r in Table(el, d).rows]
             if len(rows[0]) >= 5 and rows[0][1].lower().startswith("audit checkpoint"):
                 items = [(r[0], r[1]) for r in rows[1:] if r[1]]
-                name = re.sub(r"^[A-Z]*\d+\.\s*", "", title).capitalize()
-                name = re.sub(r"\b(ipc|tb|ohs|hai|ppe)\b", lambda m: m[0].upper(), name, flags=re.I)
-                if items[0][0].startswith("TB") and not name.lower().startswith("tb"):
-                    name = "TB: " + name
-                sections.append((name, items))
+                sections.append((title, items))
     return sections
 
 @st.cache_data
@@ -148,7 +144,7 @@ def fmt(p):
 
 def recommend(res):
     recs = []
-    for r in sorted((r for r in res if r["gaps"]), key=lambda r: r["pct"]):
+    for r in (r for r in res if r["gaps"]):
         level, due = (("High", "within 2 weeks") if r["pct"] < 60 else
                       ("Medium", "within 1 month") if r["pct"] < 85 else ("Low", "within 3 months"))
         action = next((a for k, a in ACTIONS if re.search(k, r["area"].lower())),
@@ -265,7 +261,7 @@ def make_pptx(tools):
         for i in range(0, len(scored), 10):
             part = scored[i:i + 10][::-1]
             cd = CategoryChartData()
-            cd.categories = [r["area"][:60] for r in part]
+            cd.categories = [r["area"] for r in part]
             cd.add_series("Compliance %", [r["pct"] for r in part])
             chart = slide(tool + ": compliance by area").shapes.add_chart(
                 XL_CHART_TYPE.BAR_CLUSTERED, Inches(.5), Inches(1.4), Inches(12.3), Inches(5.3), cd).chart
@@ -301,7 +297,8 @@ def audit_page(tool):
     d, sections = ss.drafts[rk], load_tool(TOOLS[tool])
     st.caption("Saved record" if get(rk) else "Not saved yet")
     s = st.selectbox("Section", range(len(sections)), key="sec" + tool,
-                     format_func=lambda i: f"{i + 1}. {sections[i][0]}")
+                     format_func=lambda i: sections[i][0])
+    st.subheader(sections[s][0])
     for i, (no, text) in enumerate(sections[s][1]):
         with st.container(border=True):
             field(st.radio, f"**{no}**  {text}", rk, f"{s}|{i}", ["Yes", "No", "N/A"], horizontal=True)
